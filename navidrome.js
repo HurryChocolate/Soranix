@@ -71,13 +71,17 @@ async function ndConnect() {
     fields: [
       { label: 'Server address', value: LS.get('ndLastUrl', ''), placeholder: 'http://...:4533', required: true },
       { label: 'User name', value: LS.get('ndLastUser', ''), required: true },
-      { label: 'Password', type: 'password', required: true }] });
+      { label: 'Password', type: 'password', required: true },
+      { label: 'Trust a certificate for this server (optional)', type: 'file', accept: '.pem,.crt,.cer,.der' }],
+    note: 'For private HTTPS servers, select the public root CA or self-signed certificate. Sign out to remove trust.' });
   if (!r) return;
-  const [url, user, pass] = r;
+  const [url, user, pass, cert] = r;
   LS.set('ndLastUrl', url.trim()); LS.set('ndLastUser', user.trim());
   libStatus('Connecting to ' + url.trim() + '...');
   try {
-    const a = await ndApi('setLogin', url, user, pass);
+    if (cert && (!cert.size || cert.size > 65536)) throw new Error('Choose one public certificate up to 64 KB.');
+    const bytes = cert ? Array.from(new Uint8Array(await cert.arrayBuffer())) : null;
+    const a = await ndApi('setLogin', url, user, pass, bytes);
     ND.base = a.base || '';
     YT.signedIn = true; YT.account = a.handle || a.name;
     for (const k of await DB.keys()) if (k.startsWith('nd:')) await DB.del(k);   // (another server or user: nothing old shows)

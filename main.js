@@ -129,6 +129,7 @@ function startServer() {
       let rel;
       try { rel = decodeURIComponent(new URL(req.url, ORIGIN).pathname).replace(/^\/+/, '') || 'index.html'; }
       catch { res.writeHead(400); return res.end(); }
+      if (rel.startsWith('nd-media/')) return require('./navidrome-main').serveMedia(req, res, rel);
       if (lfServe && (rel.startsWith('lf/') || rel.startsWith('lf-art/'))) { if (lfServe(req, res, rel)) return; }
       if (!isPublic(rel)) { res.writeHead(404); return res.end('Not found'); }
       fs.readFile(path.join(ROOT, rel), (err, data) => {
@@ -2648,7 +2649,7 @@ app.whenReady().then(async () => {
     copy: text => require('electron').clipboard.writeText(text),
   });
   // Navidrome / Subsonic server: its own file
-  require('./navidrome-main').register(ipcMain, app);
+  require('./navidrome-main').register(ipcMain, app, ORIGIN);
   // Plex Media Server: its own file
   require('./plex-main').register(ipcMain, app);
   // Radio Browser (radio-browser.info): its own file

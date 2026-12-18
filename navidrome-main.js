@@ -6,6 +6,7 @@
    (md5(password + salt)); only the server address, user name, salt and token are kept, in
    navidrome.json in Soranix's settings folder (encrypted with the system keyring where there is
    one). The password itself is never saved. */
+const https = require('node:https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -14,7 +15,40 @@ const { safeStorage } = require('electron');
 const API_VERSION = '1.16.1', CLIENT = 'Soranix';
 let fileFor = async () => { throw new Error('Navidrome is not connected'); };   // (set by register)
 
-function register(ipcMain, app) {
+// Use the chosen trust anchor only for this login. Node still checks the host,
+// expiration and certificate chain. Do not redirect authenticated requests.
+function certificate(bytes) {
+  if (!Array.isArray(bytes) || !bytes.length || bytes.length > 65536 ||
+      !bytes.every(b => Number.isInteger(b) && b >= 0 && b <= 255))
+    throw new Error('Choose one public certificate up to 64 KB.');
+  const data = Buffer.from(bytes);
+  const text = data.toString('ascii').trim();
+  if (text.includes('PRIVATE KEY') || (text.includes('-----BEGIN') &&
+      !/^-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----$/.test(text)))
+    throw new Error('Choose one public certificate, without a private key.');
+  try { return new crypto.X509Certificate(data).toString(); }
+  catch { throw new Error('Invalid certificate. Choose a PEM or DER certificate.'); }
+}
+
+function postWithCertificate(url, q, ca) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, {
+      ca, method: 'POST', signal: AbortSignal.timeout(30000),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }
+    }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('error', reject);
+      res.on('end', () => resolve({ status: res.statusCode, json: () => JSON.parse(Buffer.concat(chunks).toString()) }));
+    });
+    req.on('error', reject);
+    req.end(q.toString());
+  });
+}
+
+let serveMedia;
+
+function register(ipcMain, app, origin) {
   const FILE = path.join(app.getPath('userData'), 'navidrome.json');
   let login = null;   // { base, user, salt, token }
 
@@ -46,11 +80,50 @@ function register(ipcMain, app) {
   }
   const authQuery = l => new URLSearchParams({ u: l.user, t: l.token, s: l.salt, v: API_VERSION, c: CLIENT });
   // a link to one of the server's files (stream, cover): carries the token, like every Subsonic app
-  function link(l, method, params) {
+  function remoteLink(l, method, params) {
     const q = authQuery(l);
     for (const [k, v] of Object.entries(params || {})) if (v != null && v !== '') q.set(k, String(v));
     return `${l.base}/rest/${method}?${q}`;
   }
+  // Signed local URLs let Chromium play audio and show artwork without changing
+  // Electron's certificate policy. Logout or a new login invalidates old links.
+  function signature(l, payload) {
+    return crypto.createHmac('sha256', l.mediaKey).update(payload).digest('hex');
+  }
+  function link(l, method, params) {
+    if (!l.ca) return remoteLink(l, method, params);
+    const payload = Buffer.from(JSON.stringify([method, params])).toString('base64url');
+    return origin + '/nd-media/' + signature(l, payload) + '/' + payload;
+  }
+  serveMedia = (req, res, rel) => {
+    const fail = code => {
+      if (res.headersSent) return res.destroy();
+      res.writeHead(code); res.end();
+    };
+    const l = load();
+    const [, mac, payload, extra] = rel.split('/');
+    if (!l?.ca || !l.mediaKey || !payload || extra !== undefined ||
+        !['GET', 'HEAD'].includes(req.method) || req.headers.host !== new URL(origin).host ||
+        mac !== signature(l, payload)) return fail(404);
+    const [method, params] = JSON.parse(Buffer.from(payload, 'base64url'));
+    if (!['getCoverArt', 'stream', 'download'].includes(method)) return fail(404);
+    const headers = {};
+    if (req.headers.range) headers.Range = req.headers.range;
+    const upstream = https.request(remoteLink(l, method, params), { ca: l.ca, method: req.method, headers }, media => {
+      media.on('error', () => fail(502));
+      if (![200, 206, 416].includes(media.statusCode)) { media.resume(); return fail(502); }
+      const out = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox", 'Cross-Origin-Resource-Policy': 'same-origin' };
+      for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges'])
+        if (media.headers[key]) out[key] = media.headers[key];
+      res.writeHead(media.statusCode, out);
+      media.pipe(res);
+    });
+    upstream.setTimeout(60000, () => upstream.destroy(new Error('Timeout')));
+    upstream.on('error', () => { if (!res.destroyed) fail(502); });
+    res.on('close', () => upstream.destroy());
+    upstream.end();
+  };
   async function call(method, params = {}, l = load()) {
     if (!l) throw new Error('Connect to your Navidrome server first (library).');
     const q = authQuery(l); q.set('f', 'json');
@@ -59,8 +132,16 @@ function register(ipcMain, app) {
       for (const x of Array.isArray(v) ? v : [v]) q.append(k, String(x));
     }
     let r;
-    try { r = await fetch(`${l.base}/rest/${method}`, { method: 'POST', body: q, signal: AbortSignal.timeout(30000) }); }
-    catch { throw new Error(`Could not reach the server at ${l.base}.`); }
+    const url = `${l.base}/rest/${method}`;
+    try {
+      r = l.ca ? await postWithCertificate(url, q, l.ca)
+        : await fetch(url, { method: 'POST', body: q, signal: AbortSignal.timeout(30000) });
+    } catch (err) {
+      const code = err.cause?.code || err.code || '';
+      if (/CERT|ISSUER|SELF_SIGNED|VERIFY_LEAF/.test(code))
+        throw new Error('HTTPS certificate rejected. Check the server name, expiry and trusted certificate.');
+      throw new Error(`Could not reach the server at ${l.base}.`);
+    }
     if (r.status === 404) throw new Error('That address has no Subsonic API (is it the Navidrome address?)');
     let j;
     try { j = (await r.json())['subsonic-response']; } catch { throw new Error(`The server answered ${r.status}, not a Subsonic answer.`); }
@@ -113,11 +194,16 @@ function register(ipcMain, app) {
     // the server address for links to its own web page (Navidrome's /app)
     async base() { return load()?.base || ''; },
     // connect: checked with the server right away; nothing is kept if it says no
-    async setLogin(url, user, pass) {
+    async setLogin(url, user, pass, cert) {
       const base = cleanBase(url), u = String(user || '').trim(), p = String(pass || '');
       if (!u || !p) throw new Error('give the user name and password');
       const salt = crypto.randomBytes(12).toString('hex');
       const l = { base, user: u, salt, token: crypto.createHash('md5').update(p + salt).digest('hex') };
+      if (cert != null) {
+        if (!base.startsWith('https://')) throw new Error('Use an https:// address with a trusted certificate.');
+        l.ca = certificate(cert);
+        l.mediaKey = crypto.randomBytes(32).toString('hex');
+      }
       const j = await call('ping', {}, l);
       save({ ...l, server: j.type || 'subsonic', serverVersion: j.serverVersion || j.version || '' });
       return { name: u, handle: u + '@' + new URL(base).host, base };
@@ -290,4 +376,7 @@ function register(ipcMain, app) {
   });
 }
 
-module.exports = { register, fileFor: id => fileFor(id) };
+module.exports = { register, serveMedia(req, res, rel) {
+  if (serveMedia) return serveMedia(req, res, rel);
+  res.writeHead(404); res.end();
+}, fileFor: id => fileFor(id) };

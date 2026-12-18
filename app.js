@@ -3883,7 +3883,7 @@ function winDialog({ title = 'SORANIX', message = '', fields = [], ok = 'OK', ca
         `${image.url ? `<img src="${esc(image.url)}" alt="">` : '<img alt="" style="display:none">'}` +
         `<span class="dlg-imgtxt">\u270E Choose photo</span></div><div class="dlg-fields">` : '') +
       fields.map((f, i) => `<label class="dlg-f">${f.label ? `<span>${esc(f.label)}</span>` : ''}` +
-        `<input data-i="${i}"${f.type ? ` type="${esc(f.type)}"` : ''} value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}" spellcheck="false" autocomplete="off"></label>`).join('') +
+        `<input data-i="${i}"${f.type ? ` type="${esc(f.type)}"${f.accept ? ` accept="${esc(f.accept)}"` : ''}` : ''} value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}" spellcheck="false" autocomplete="off"></label>`).join('') +
       (image ? `</div></div><input type="file" accept="image/jpeg,image/png,image/webp,image/gif" data-file hidden>` : '') +
       (note ? `<div class="dlg-note">${esc(note)}</div>` : '') +
       `<div class="dlg-btns">${cancel ? `<button class="btn" data-c>${esc(cancel)}</button>` : ''}` +
@@ -3909,7 +3909,7 @@ function winDialog({ title = 'SORANIX', message = '', fields = [], ok = 'OK', ca
       const vals = inputs.map(x => x.value);
       const miss = fields.findIndex((f, i) => f.required && !vals[i].trim());
       if (miss >= 0) { inputs[miss].focus(); inputs[miss].classList.add('need'); return; }
-      const out = vals.map(v => v.trim());
+      const out = vals.map((v, i) => fields[i].type === 'file' ? inputs[i].files[0] : v.trim());
       if (image) out.image = picked;
       done(out);
     };
@@ -3917,7 +3917,7 @@ function winDialog({ title = 'SORANIX', message = '', fields = [], ok = 'OK', ca
       if (!active()) return;   // (another window is in front: its keys are its own)
       e.stopPropagation();
       if (e.key === 'Escape') { e.preventDefault(); done(no); }
-      else if (e.key === 'Enter') { e.preventDefault(); submit(); }
+      else if (e.key === 'Enter' && e.target.type !== 'file') { e.preventDefault(); submit(); }
     };
     addEventListener('keydown', key, true);
     $('[data-ok]', back).onclick = submit;
